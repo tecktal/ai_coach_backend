@@ -1,0 +1,80 @@
+services:
+  app:
+    build: .
+    container_name: ai_coach_backend
+    restart: always
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./.env:/root/.env
+      - ./ai-coach-prototype-484318-d21b31cabe00.json:/root/ai-coach-prototype-484318-d21b31cabe00.json
+    environment:
+      - GOOGLE_APPLICATION_CREDENTIALS=/root/ai-coach-prototype-484318-d21b31cabe00.json
+    depends_on:
+      - postgres
+      - minio
+    networks:
+      - default
+      - directus_default
+
+  postgres:
+    image: postgres:15
+    container_name: ai_coach_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: directus_user
+      POSTGRES_PASSWORD: SuperSecureDBPassword
+      POSTGRES_DB: ai_coach
+    volumes:
+      - ai_coach_postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    networks:
+      - default
+
+  minio:
+    image: minio/minio
+    container_name: ai_coach_minio
+    restart: always
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - ai_coach_minio_data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    networks:
+      - default
+
+volumes:
+  ai_coach_postgres_data:
+  ai_coach_minio_data:
+
+
+networks:
+  directus_default:
+    external: true
+
+# version: '3.8'
+
+# services:
+#   app:
+#     build: .
+#     container_name: ai_coach_backend
+#     restart: always
+#     ports:
+#       - "8080:8080"
+#     volumes:
+#       - ./.env:/root/.env
+#       - ./ai-coach-prototype-484318-d21b31cabe00.json:/root/ai-coach-prototype-484318-d21b31cabe00.json
+#     environment:
+#       - GOOGLE_APPLICATION_CREDENTIALS=/root/ai-coach-prototype-484318-d21b31cabe00.json
+#     networks:
+#       - default
+#       - directus_default
+
+# networks:
+#   directus_default:
+#     external: true
