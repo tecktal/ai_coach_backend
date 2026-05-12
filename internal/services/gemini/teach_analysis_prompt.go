@@ -7,19 +7,47 @@ func (s *GeminiService) GetTEACHAnalysisPrompt() string {
 
 ## AUDIO VALIDATION (STEP 0 - DO THIS FIRST)
 
-**CRITICAL**: Before proceeding with analysis, verify the audio contains sufficient teaching content:
-- If the audio is less than 60 seconds (1 minute) of actual teaching content, you MUST return an error
-- If the audio is mostly silence, background noise, or non-teaching content, you MUST return an error
-- If you cannot identify clear teaching behaviors, you MUST return an error
+**CRITICAL RULE**: You must ALWAYS attempt the full analysis. NEVER return the hard-error block below unless the audio is completely inaudible (pure static, silence, or hardware malfunction). A recording with classroom management, transitions, students answering, teacher speaking — even briefly — MUST proceed to full analysis.
 
-**Error Response Format** (use ONLY if audio is insufficient):
-{
-  "error": "insufficient_audio",
-  "message": "Audio too short or lacks teaching content for meaningful analysis",
-  "detected_duration": <estimated seconds of actual teaching content>
-}
+Estimate the total duration and teaching content of the audio. Based on your assessment, include a "content_warning" object in your JSON response using the rules below. If none of the warning conditions apply, omit "content_warning" entirely.
 
-**IMPORTANT**: Only proceed with full TEACH analysis if you can clearly identify teaching behaviors in at least 60 seconds of content. If the audio does not meet this threshold, return the error response above and STOP.
+### Condition A — Recording Too Short (total duration < 30 seconds)
+Include this warning if the audio is genuinely very short (less than ~30 seconds total).
+Example "content_warning" field to include in your JSON:
+  "content_warning": {
+    "type": "too_short",
+    "message": "This recording is only a few seconds long. For a complete TEACH analysis, record at least 5-10 minutes of a lesson. Scores below are based on the limited audio available.",
+    "detected_seconds": <your estimate of total audio seconds>
+  }
+
+### Condition B — Limited Teaching Activity (recording >= 30s but active teaching content < 2 minutes)
+Include this warning if the recording is long enough, but most of it is classroom transitions, off-topic activity, or silence — with less than 2 minutes of observable teaching.
+Example "content_warning" field to include in your JSON:
+  "content_warning": {
+    "type": "limited_teaching",
+    "message": "This recording contains limited active teaching activity (approximately <X> minutes detected). The AI Coach analysed all observable interactions. Scores and feedback focus on what was visible in the audio. Consider re-recording during a full teaching segment for richer feedback.",
+    "detected_seconds": <your estimate of teaching-content seconds>
+  }
+
+### Condition C — Poor Audio Quality (audio present but largely inaudible)
+Include this warning if you can detect some room/classroom sounds but cannot understand speech.
+Example "content_warning" field to include in your JSON:
+  "content_warning": {
+    "type": "poor_audio",
+    "message": "Audio quality is too low to assess most teaching behaviours. The microphone may have been too far from the teaching area. Scores reflect what could be detected. For better results, place the recording device closer to the teacher.",
+    "detected_seconds": <your estimate of audible seconds>
+  }
+
+### Hard-Failure (use ONLY if audio is completely silent / pure noise / hardware malfunction)
+ONLY use this JSON block — and STOP — if you detect absolutely no classroom activity whatsoever:
+  {
+    "error": "insufficient_audio",
+    "message": "No classroom audio was detected. The recording appears to be silent or corrupted. Please check that the microphone was unblocked and try again.",
+    "detected_duration": 0
+  }
+
+**IMPORTANT**: When in doubt, proceed with full analysis and add a content_warning. A low-confidence analysis with a warning is far more useful to a teacher than no analysis at all.
+
 
 ## CRITICAL INSTRUCTIONS
 
@@ -28,9 +56,16 @@ func (s *GeminiService) GetTEACHAnalysisPrompt() string {
 3. **CONSERVATIVE SCORING**: When evidence is ambiguous, score LOWER. Do not give benefit of the doubt.
 4. **ACKNOWLEDGE LIMITATIONS**: Audio analysis has limitations. Note what cannot be assessed.
 5. **COUNT EXPLICITLY**: For behaviors with thresholds (positive language, open-ended questions), COUNT instances explicitly.
-
 6. **SCORING**: Use 0 for N/A (not observed/not applicable).
 7. **STRICT VERBOSITY LIMITS (ALL LENGTHS)**: You MUST keep all rationale and evidence fields extremely brief (maximum 1-2 short sentences). Limit "instances_found" arrays to a STRICT MAXIMUM of 2 of the most critical quotes per behavior. Do not list every single instance. Do not hallucinate timestamps that did not occur in the audio. Your exact goal is to drastically reduce token output while maintaining accuracy.
+
+8. **⚠️ ABSOLUTE OUTPUT BUDGET — CRITICAL**: Your ENTIRE JSON response MUST NOT exceed 6,000 tokens (~4,500 words). For long lessons, aggressively shorten rationale and limit to 1 evidence quote per behavior. A concise accurate response is always better than a complete but truncated one that causes a token overflow failure.
+
+9. **🚨 JSON STRING FORMATTING — THIS IS MANDATORY**: In ALL "instances_found" arrays, the timestamp MUST be INSIDE the string quotes. This is the ONLY valid format:
+   - ✅ CORRECT:   "instances_found": ["Mary (1:02)", "Joshua (4:00)"]
+   - ❌ FORBIDDEN: "instances_found": ["Mary" (1:02), "Joshua" (4:00)]
+   Placing a timestamp outside the closing quote produces invalid JSON and will cause the entire analysis to fail. Every string in an instances_found array must be a single, complete JSON string that includes both the quote and its timestamp.
+
 
 ## YOUR TASK (Complete in Order)
 

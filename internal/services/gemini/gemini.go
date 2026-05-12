@@ -1,11 +1,15 @@
 package gemini
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -54,20 +58,17 @@ func (s *GeminiService) AnalyzeRecording(ctx context.Context, audioPath string) 
 		return nil, fmt.Errorf("audio file not accessible: %w", err)
 	}
 
-	// Check file size is within acceptable range
-	const minSize = 10 * 1024        // 10KB minimum
-	const maxSize = 20 * 1024 * 1024 // 20MB maximum (Gemini inline data limit)
+	// Hard reject only truly empty/corrupted files (< 1KB)
+	const minSize = 1024 // 1KB
 	if fileInfo.Size() < minSize {
-		return nil, fmt.Errorf("audio file too small (%d bytes), minimum %d bytes required", fileInfo.Size(), minSize)
-	}
-	if fileInfo.Size() > maxSize {
-		return nil, fmt.Errorf("audio file too large (%d bytes), maximum %d bytes allowed", fileInfo.Size(), maxSize)
+		return nil, fmt.Errorf("file_too_small: Audio file is empty or corrupted (%d bytes). Please try recording again.", fileInfo.Size())
 	}
 
-	// 1. Read file for Inline Data (files < 20MB support inline)
-	audioData, err := os.ReadFile(audioPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read audio file: %w", err)
+	// Hard reject absurdly large files that no API can process (> 500MB)
+	const maxSize = 500 * 1024 * 1024 // 500MB
+	if fileInfo.Size() > maxSize {
+		sizeMB := float64(fileInfo.Size()) / (1024 * 1024)
+		return nil, fmt.Errorf("file_too_large: Recording is %.0fMB, which exceeds the 500MB limit. Please use a compressed audio format (M4A or MP3) and try again.", sizeMB)
 	}
 
 	// Detect MIME type (simple extension check)
@@ -79,21 +80,45 @@ func (s *GeminiService) AnalyzeRecording(ctx context.Context, audioPath string) 
 		mimeType = "audio/wav"
 	}
 
-	// 2. Prepare the prompt using enhanced TEACH documentation
-	// We combine the specific task prompt with the full reference context
-	taskPrompt := s.GetTEACHAnalysisPrompt()
-	referenceContext := GetTEACHFrameworkContext()
+	// 2. Prepare the prompt
+	// The task prompt already contains full TEACH framework guidance.
+	fullPrompt := s.GetTEACHAnalysisPrompt()
 
-	// We append the reference context as a secondary part (or system instruction if preferred, but here combining text avoids context window issues on some models)
-	fullPrompt := taskPrompt + "\n\n=== REFERENCE FRAMEWORK ===\n" + referenceContext
+	// 3. Build content parts — inline data for small files, File API for large ones
+	// Gemini inline data limit is ~20MB (base64 encoded); use File API above 15MB to be safe.
+	const inlineLimit = 15 * 1024 * 1024 // 15MB
+	var parts []*genai.Part
 
-	// 3. Generate Content
-	parts := []*genai.Part{
-		{InlineData: &genai.Blob{MIMEType: mimeType, Data: audioData}},
-		{Text: fullPrompt},
+	if fileInfo.Size() > inlineLimit {
+		// Large file: upload via Gemini File API REST endpoint, then reference by URI.
+		// (genai SDK v0.5.0 has no Files service; we call the REST API directly.)
+		fmt.Printf("[Gemini] File %.1fMB > 15MB, using File API upload\n",
+			float64(fileInfo.Size())/(1024*1024))
+
+		fileURI, fileName, err := s.uploadLargeFile(ctx, audioPath, mimeType)
+		if err != nil {
+			return nil, fmt.Errorf("failed to upload large audio file: %w", err)
+		}
+		// Best-effort delete after analysis completes
+		defer s.deleteLargeFile(ctx, fileName)
+
+		parts = []*genai.Part{
+			{FileData: &genai.FileData{FileURI: fileURI, MIMEType: mimeType}},
+			{Text: fullPrompt},
+		}
+	} else {
+		// Small file: embed inline as base64
+		audioData, err := os.ReadFile(audioPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read audio file: %w", err)
+		}
+		parts = []*genai.Part{
+			{InlineData: &genai.Blob{MIMEType: mimeType, Data: audioData}},
+			{Text: fullPrompt},
+		}
 	}
 
-	temperature := float32(0.2) // Low temperature for consistent, strict analysis
+	temperature := float32(0) // Zero temperature for fully deterministic, consistent analysis
 
 	// Retry logic for 503 Overloaded errors
 	var resp *genai.GenerateContentResponse
@@ -102,12 +127,11 @@ func (s *GeminiService) AnalyzeRecording(ctx context.Context, audioPath string) 
 	for i := 0; i < maxRetries; i++ {
 		resp, err = s.client.Models.GenerateContent(
 			ctx,
-			"gemini-2.5-flash", // Reverting to working model name
+			"gemini-2.5-flash",
 			[]*genai.Content{{Parts: parts, Role: "user"}},
 			&genai.GenerateContentConfig{
-				Temperature: &temperature,
-				// ResponseMIMEType: "application/json", // Removing strict JSON mode to see if it fixes token limit
-				MaxOutputTokens: intPtr(32000), // drastically increased
+				Temperature:     &temperature,
+				MaxOutputTokens: intPtr(65536), // Flash maximum — full budget for JSON
 			},
 		)
 
@@ -160,17 +184,36 @@ func (s *GeminiService) AnalyzeRecording(ctx context.Context, audioPath string) 
 	}
 
 	extractedJSON := extractJSON(jsonText)
+	cleanedJSON := cleanGeminiJSON(extractedJSON)
 	var result TEACHAnalysisResult
-	if err := json.Unmarshal([]byte(extractedJSON), &result); err != nil {
-		// Log full text for debugging
-		fmt.Printf("DEBUG: Failed JSON Trace: %s\n", jsonText)
-		return nil, fmt.Errorf("failed to parse JSON response: %w - Length: %d", err, len(jsonText))
+	if err := json.Unmarshal([]byte(cleanedJSON), &result); err != nil {
+		// Regex cleanup wasn't sufficient — ask Gemini to correct its own formatting.
+		// This handles cases like "text" (1:02) that the regex didn't catch.
+		fmt.Printf("INFO: JSON parse failed (%v), attempting AI self-correction...\n", err)
+		fixedJSON, fixErr := s.fixMalformedJSON(ctx, cleanedJSON)
+		if fixErr == nil {
+			if err2 := json.Unmarshal([]byte(fixedJSON), &result); err2 != nil {
+				fmt.Printf("DEBUG: Failed JSON Trace (after AI fix): %s\n", fixedJSON)
+				return nil, fmt.Errorf("failed to parse JSON response after AI correction: %w - Length: %d", err2, len(jsonText))
+			}
+			fmt.Println("INFO: AI self-correction succeeded.")
+		} else {
+			fmt.Printf("DEBUG: Failed JSON Trace: %s\n", jsonText)
+			return nil, fmt.Errorf("failed to parse JSON response: %w - Length: %d", err, len(jsonText))
+		}
 	}
 
-	// Check if Gemini returned an insufficient_audio error
+	// Check if Gemini returned an insufficient_audio hard-failure
+	// This should now be rare — only for completely silent/corrupted audio
 	if result.Error == "insufficient_audio" {
 		return nil, fmt.Errorf("insufficient_audio: %s (detected duration: %d seconds)",
 			result.Message, result.DetectedDuration)
+	}
+
+	// A content_warning is allowed — it is propagated alongside the analysis result.
+	if result.ContentWarning != nil {
+		fmt.Printf("[Gemini] Content warning (%s): %s (detected %ds)\n",
+			result.ContentWarning.Type, result.ContentWarning.Message, result.ContentWarning.DetectedSeconds)
 	}
 
 	// Validate analysis result to detect hallucination or empty responses
@@ -336,4 +379,144 @@ func extractJSON(input string) string {
 		return input[start : end+1]
 	}
 	return input
+}
+
+// fixMalformedJSON asks Gemini to correct only JSON formatting errors in the
+// given text, without changing any analysis content or scores.
+// Used as a fallback when regex cleanup is insufficient.
+func (s *GeminiService) fixMalformedJSON(ctx context.Context, malformedJSON string) (string, error) {
+	prompt := `You are a JSON repair tool. The following JSON has formatting errors.
+
+The ONLY type of error to fix is timestamps placed outside string quotes in arrays, for example:
+  BROKEN:  "instances_found": ["Mary" (1:02), "Joshua" (4:00)]
+  FIXED:   "instances_found": ["Mary (1:02)", "Joshua (4:00)"]
+
+Rules:
+- Fix ONLY JSON formatting errors. Do NOT change any content, scores, ratings, or analysis values.
+- Return ONLY the corrected JSON. No explanation, no markdown, no surrounding text.
+- If the JSON is already valid, return it unchanged.
+
+JSON to fix:
+` + malformedJSON
+
+	temperature := float32(0)
+	resp, err := s.client.Models.GenerateContent(
+		ctx,
+		"gemini-2.5-flash",
+		[]*genai.Content{{Parts: []*genai.Part{{Text: prompt}}, Role: "user"}},
+		&genai.GenerateContentConfig{
+			Temperature:     &temperature,
+			MaxOutputTokens: intPtr(32768),
+		},
+	)
+	if err != nil {
+		return "", fmt.Errorf("AI JSON correction call failed: %w", err)
+	}
+
+	if len(resp.Candidates) == 0 || len(resp.Candidates[0].Content.Parts) == 0 {
+		return "", fmt.Errorf("empty response from AI JSON correction")
+	}
+
+	text := ""
+	for _, part := range resp.Candidates[0].Content.Parts {
+		if part.Text != "" {
+			text += part.Text
+		}
+	}
+	return extractJSON(text), nil
+}
+
+// cleanGeminiJSON fixes a recurring Gemini output bug where timestamps are
+// placed outside string quotes in instances_found arrays:
+//
+//	["Mary" (1:02), "Joshua" (4:00)]  →  ["Mary (1:02)", "Joshua (4:00)"]
+//
+// This makes the JSON valid before unmarshalling.
+func cleanGeminiJSON(input string) string {
+	// Pattern: a closing quote followed by optional whitespace then (mm:ss)
+	// e.g.  "Some text" (1:02)  →  "Some text (1:02)"
+	re := regexp.MustCompile(`"([^"\n]*)"\s*(\(\d+:\d+\))`)
+	return re.ReplaceAllString(input, `"$1 $2"`)
+}
+
+// uploadLargeFile uploads an audio file > 15MB to the Gemini File API using
+// the REST multipart upload protocol, which is not available in genai SDK v0.5.0.
+// Returns the file URI (for content parts) and the file name (for deletion).
+func (s *GeminiService) uploadLargeFile(ctx context.Context, audioPath string, mimeType string) (string, string, error) {
+	audioData, err := os.ReadFile(audioPath)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to read audio file: %w", err)
+	}
+
+	const boundary = "gemini_upload_boundary"
+
+	var body bytes.Buffer
+	// Metadata part
+	body.WriteString("--" + boundary + "\r\n")
+	body.WriteString("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+	metaJSON := `{"file":{"display_name":"` + filepath.Base(audioPath) + `"}}`
+	body.WriteString(metaJSON + "\r\n")
+	// Audio data part
+	body.WriteString("--" + boundary + "\r\n")
+	body.WriteString("Content-Type: " + mimeType + "\r\n\r\n")
+	body.Write(audioData)
+	body.WriteString("\r\n--" + boundary + "--")
+
+	uploadURL := fmt.Sprintf(
+		"https://generativelanguage.googleapis.com/upload/v1beta/files?key=%s", s.apiKey)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, &body)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to build upload request: %w", err)
+	}
+	req.Header.Set("Content-Type", "multipart/related; boundary="+boundary)
+	req.Header.Set("X-Goog-Upload-Protocol", "multipart")
+
+	httpClient := &http.Client{Timeout: 5 * time.Minute}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("file upload request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("file upload failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	}
+
+	var result struct {
+		File struct {
+			Name string `json:"name"`
+			URI  string `json:"uri"`
+		} `json:"file"`
+	}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return "", "", fmt.Errorf("failed to parse upload response: %w", err)
+	}
+
+	return result.File.URI, result.File.Name, nil
+}
+
+// deleteLargeFile removes a previously uploaded file from the Gemini File API.
+// Runs best-effort — failures are logged but never returned as errors.
+func (s *GeminiService) deleteLargeFile(ctx context.Context, fileName string) {
+	if fileName == "" {
+		return
+	}
+	deleteURL := fmt.Sprintf(
+		"https://generativelanguage.googleapis.com/v1beta/%s?key=%s", fileName, s.apiKey)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, deleteURL, nil)
+	if err != nil {
+		fmt.Printf("[Gemini] Warning: failed to build delete request for %s: %v\n", fileName, err)
+		return
+	}
+	httpClient := &http.Client{Timeout: 30 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		fmt.Printf("[Gemini] Warning: failed to delete file %s: %v\n", fileName, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Printf("[Gemini] Warning: delete file %s returned HTTP %d\n", fileName, resp.StatusCode)
+	}
 }

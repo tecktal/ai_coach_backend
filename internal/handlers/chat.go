@@ -245,36 +245,8 @@ func (h *ChatHandler) SendMessage(c *gin.Context) {
 		})
 	}
 
-	// Build analysis context
-	analysisContext := "No specific lesson analysis available for this session. Ask general teaching questions."
-	if session.AnalysisID != nil {
-		analysis, err := h.repo.GetAnalysisByID(c.Request.Context(), *session.AnalysisID)
-		if err == nil && analysis != nil {
-			// Fetch recording details for context (Subject/Grade)
-			rec, _ := h.repo.GetRecordingByID(c.Request.Context(), analysis.RecordingID)
-			subject := "Unknown Subject"
-			grade := "Unknown Grade"
-			if rec != nil {
-				if rec.Subject != nil {
-					subject = *rec.Subject
-				}
-				if rec.GradeLevel != nil {
-					grade = *rec.GradeLevel
-				}
-			}
-
-			analysisContext = fmt.Sprintf(`CONTEXT: The user is asking about a specific lesson they taught.
-Lesson Details: %s - %s
-Overall Score: %.1f/5
-Summary: %s
-
-DETAILED TEACHING FEEDBACK:
-Strengths: %s
-Improvements: %s
-Recommendations: %s
-`, subject, grade, ptrFloat(analysis.OverallScore), ptrStr(analysis.Summary), analysis.Strengths, analysis.AreasForImprovement, analysis.Recommendations)
-		}
-	}
+	// Build analysis context (current lesson + prior lessons for cross-lesson memory)
+	analysisContext := h.buildAnalysisContext(c.Request.Context(), session, userID)
 
 	// Generate response
 	response, err := h.gemini.GetCoachingResponse(c.Request.Context(), history, analysisContext)
@@ -359,28 +331,8 @@ func (h *ChatHandler) StreamMessage(c *gin.Context) {
 		})
 	}
 
-	// Build context (same as SendMessage)
-	analysisContext := "No specific lesson analysis available."
-	if session.AnalysisID != nil {
-		analysis, err := h.repo.GetAnalysisByID(c.Request.Context(), *session.AnalysisID)
-		if err == nil && analysis != nil {
-			rec, _ := h.repo.GetRecordingByID(c.Request.Context(), analysis.RecordingID)
-			subject := "Unknown"
-			grade := "Unknown"
-			if rec != nil {
-				if rec.Subject != nil {
-					subject = *rec.Subject
-				}
-				if rec.GradeLevel != nil {
-					grade = *rec.GradeLevel
-				}
-			}
-
-			// simplified context building
-			analysisContext = fmt.Sprintf("Lesson: %s - %s. Score: %.1f. Summary: %s",
-				subject, grade, *analysis.OverallScore, *analysis.Summary)
-		}
-	}
+	// Build context (current lesson + prior lessons)
+	analysisContext := h.buildAnalysisContext(c.Request.Context(), session, userID)
 
 	// Start stream
 	fullResponse := ""
@@ -406,6 +358,17 @@ func (h *ChatHandler) StreamMessage(c *gin.Context) {
 	}
 	h.repo.CreateChatMessage(context.Background(), assistantMessage)
 
+	// Log what we actually sent so we can compare with client
+	fmt.Printf("[SSE] StreamMessage done. fullResponse len=%d\n", len(fullResponse))
+	if len(fullResponse) > 0 {
+		first := fullResponse
+		if len(first) > 100 { first = first[:100] }
+		last := fullResponse
+		if len(last) > 100 { last = last[len(last)-100:] }
+		fmt.Printf("[SSE] FIRST 100: %s\n", first)
+		fmt.Printf("[SSE]  LAST 100: %s\n", last)
+	}
+
 	// Send done event
 	c.SSEvent("done", "Stream finished")
 }
@@ -429,4 +392,90 @@ func ptrInt(i *int) int {
 		return 0
 	}
 	return *i
+}
+
+// buildAnalysisContext builds the Gemini system context string for a chat session.
+// It includes:
+//  1. The current lesson's full analysis (scores, strengths, improvements)
+//  2. The teacher's last 2 prior lessons for cross-lesson memory
+//
+// This allows the AI coach to acknowledge improvement and reference past struggles.
+func (h *ChatHandler) buildAnalysisContext(ctx context.Context, session *models.ChatSession, userID uuid.UUID) string {
+	if session.AnalysisID == nil {
+		return "No specific lesson analysis available for this session. Answer general teaching questions."
+	}
+
+	// ── Current lesson ───────────────────────────────────────────────────────
+	analysis, err := h.repo.GetAnalysisByID(ctx, *session.AnalysisID)
+	if err != nil || analysis == nil {
+		return "No specific lesson analysis available for this session. Answer general teaching questions."
+	}
+
+	rec, _ := h.repo.GetRecordingByID(ctx, analysis.RecordingID)
+	subject := "Unknown Subject"
+	grade := "Unknown Grade"
+	if rec != nil {
+		if rec.Subject != nil {
+			subject = *rec.Subject
+		}
+		if rec.GradeLevel != nil {
+			grade = *rec.GradeLevel
+		}
+	}
+
+	currentCtx := fmt.Sprintf(
+		`CURRENT LESSON CONTEXT:
+Lesson: %s — %s
+Overall Score: %.1f/5
+Summary: %s
+Strengths: %v
+Areas for Improvement: %v
+Recommendations: %v`,
+		subject, grade,
+		ptrFloat(analysis.OverallScore),
+		ptrStr(analysis.Summary),
+		analysis.Strengths,
+		analysis.AreasForImprovement,
+		analysis.Recommendations,
+	)
+
+	// ── Prior lessons (cross-lesson memory) ──────────────────────────────────
+	allAnalyses, err := h.repo.GetAnalysesByUserID(ctx, userID)
+	if err != nil || len(allAnalyses) <= 1 {
+		// Only 1 (or none) — no prior context to add
+		return currentCtx
+	}
+
+	priorCtx := ""
+	count := 0
+	for _, prior := range allAnalyses {
+		if prior.ID == analysis.ID {
+			continue // Skip the current lesson
+		}
+		if count >= 2 {
+			break
+		}
+		priorCtx += fmt.Sprintf(
+			"  • %s: Score %.1f/5 — focus areas: %v\n",
+			prior.CreatedAt.Format("Jan 2"),
+			ptrFloat(prior.OverallScore),
+			prior.AreasForImprovement,
+		)
+		count++
+	}
+
+	if priorCtx == "" {
+		return currentCtx
+	}
+
+	return currentCtx + fmt.Sprintf(`
+
+PREVIOUS LESSONS (last %d):
+%s
+IMPORTANT COACHING INSTRUCTIONS:
+- If the teacher improved on a previously noted weakness, acknowledge and celebrate it.
+- If a weakness from a prior lesson recurs, gently note the pattern and offer a specific strategy.
+- Reference dates naturally ("since your Jan 2 lesson...") to make feedback feel personal.
+- Do not list all prior scores robotically — weave context in naturally only when relevant.`,
+		count, priorCtx)
 }

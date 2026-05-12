@@ -86,6 +86,8 @@ func main() {
 	// Set up Gin router
 	gin.SetMode(cfg.GinMode)
 	router := gin.Default()
+	// Allow up to 200MB audio uploads in memory before spilling to disk
+	router.MaxMultipartMemory = 200 << 20 // 200 MiB
 
 	// CORS configuration
 	corsConfig := cors.Config{
@@ -128,6 +130,7 @@ func main() {
 	{
 		authProtected.GET("/me", authHandler.GetMe)
 		authProtected.PUT("/me", authHandler.UpdateMe)
+		authProtected.POST("/change-password", authHandler.ChangePassword)
 	}
 
 	recordings := router.Group("/api/v1/recordings")
@@ -166,10 +169,13 @@ func main() {
 		progress.GET("/trends", progressHandler.GetTrends)
 	}
 
-	// Create HTTP server
+	// Create HTTP server with generous timeouts for large audio uploads
 	srv := &http.Server{
-		Addr:    ":" + cfg.Port,
-		Handler: router,
+		Addr:         ":" + cfg.Port,
+		Handler:      router,
+		ReadTimeout:  5 * time.Minute,  // allow up to 5min for large file uploads
+		WriteTimeout: 10 * time.Minute, // analysis can take a few minutes
+		IdleTimeout:  120 * time.Second,
 	}
 
 	// Start server in goroutine

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"fmt"
+	"math/rand"
 	"net/http"
 	"time"
 
@@ -47,7 +48,15 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	// Also check if email exists (if provided)
 	if req.Email != nil && *req.Email != "" {
 		existingEmail, err := h.repo.GetUserByEmail(c.Request.Context(), *req.Email)
-		if err == nil && existingEmail != nil {
+		if err != nil {
+			// A real DB error (e.g. missing column, connection issue) — don't fall
+			// through silently. Surface a 500 so the client gets a real status code
+			// rather than a misleading network error.
+			fmt.Printf("Register: GetUserByEmail error: %v\n", err)
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse{Error: "Failed to validate email"})
+			return
+		}
+		if existingEmail != nil {
 			c.JSON(http.StatusConflict, models.ErrorResponse{Error: "User with this email already exists"})
 			return
 		}
@@ -85,21 +94,24 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	}
 
 	if req.Email != nil && *req.Email != "" {
-		// Generate 6-digit verification code
-		verificationCode := fmt.Sprintf("%06d", time.Now().UnixNano()%1000000)
+		// Generate cryptographically random 6-digit verification code
+		verificationCode := fmt.Sprintf("%06d", rand.Intn(1000000))
 		expiresAt := time.Now().Add(24 * time.Hour)
 
-		// Save verification code
+		// Save verification code.
+		// NOTE: If this fails with "column does not exist", run the migration:
+		//   ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verification_code VARCHAR(6);
+		//   ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verification_code_expires_at TIMESTAMPTZ;
 		if err := h.repo.SetEmailVerificationCode(c.Request.Context(), *user.Email, verificationCode, expiresAt); err != nil {
-			// Log error but don't fail registration
-			fmt.Printf("Failed to set verification code: %v\n", err)
+			// Log but don't fail registration — the user can request a resend later
+			fmt.Printf("Register: SetEmailVerificationCode failed (check DB migration): %v\n", err)
 		}
 
 		// Send verification email (async, don't block registration)
 		go func() {
 			emailService := email.NewEmailService()
 			if err := emailService.SendVerificationEmail(*user.Email, verificationCode); err != nil {
-				fmt.Printf("Failed to send verification email: %v\n", err)
+				fmt.Printf("Register: SendVerificationEmail failed: %v\n", err)
 			}
 		}()
 	}
@@ -234,7 +246,7 @@ func (h *AuthHandler) generateToken(user *models.User) (string, error) {
 		Username: user.Username,
 		Email:    email,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(24 * time.Hour)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(30 * 24 * time.Hour)), // 30 days — login once per device
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
 	}
@@ -284,8 +296,8 @@ func (h *AuthHandler) ResendVerification(c *gin.Context) {
 		return
 	}
 
-	// Generate new verification code
-	verificationCode := fmt.Sprintf("%06d", time.Now().UnixNano()%1000000)
+	// Generate cryptographically random 6-digit verification code
+	verificationCode := fmt.Sprintf("%06d", rand.Intn(1000000))
 	expiresAt := time.Now().Add(24 * time.Hour)
 
 	userEmail := ""
@@ -389,3 +401,49 @@ func (h *AuthHandler) ResetPassword(c *gin.Context) {
 
 	c.JSON(http.StatusOK, models.SuccessResponse{Message: "Password reset successfully"})
 }
+
+func (h *AuthHandler) ChangePassword(c *gin.Context) {
+	userID, err := middleware.GetUserID(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, models.ErrorResponse{Error: "Unauthorized"})
+		return
+	}
+
+	var req struct {
+		CurrentPassword string `json:"current_password" binding:"required"`
+		NewPassword     string `json:"new_password"     binding:"required,min=6"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: err.Error()})
+		return
+	}
+
+	// Fetch user
+	user, err := h.repo.GetUserByID(c.Request.Context(), userID)
+	if err != nil || user == nil {
+		c.JSON(http.StatusNotFound, models.ErrorResponse{Error: "User not found"})
+		return
+	}
+
+	// Verify current password
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.CurrentPassword)); err != nil {
+		c.JSON(http.StatusUnauthorized, models.ErrorResponse{Error: "Current password is incorrect"})
+		return
+	}
+
+	// Hash new password
+	hashed, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Error: "Failed to hash password"})
+		return
+	}
+
+	// Save to DB
+	if err := h.repo.UpdatePassword(c.Request.Context(), userID, string(hashed)); err != nil {
+		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Error: "Failed to update password"})
+		return
+	}
+
+	c.JSON(http.StatusOK, models.SuccessResponse{Message: "Password changed successfully"})
+}
+

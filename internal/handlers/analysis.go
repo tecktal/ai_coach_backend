@@ -148,22 +148,24 @@ func (h *AnalysisHandler) Analyze(c *gin.Context) {
 			return
 		}
 
-		// Check minimum file size (10KB) to catch empty/corrupted files
-		const minFileSizeBytes = 10 * 1024 // 10KB
+		// Check minimum file size (1KB) to catch empty/corrupted files
+		const minFileSizeBytes = 1024 // 1KB
 		if fileInfo.Size() < minFileSizeBytes {
-			log.Printf("Background: Audio file too small for recording %s (user %s): %d bytes (minimum %d bytes)",
-				recordingID, userID, fileInfo.Size(), minFileSizeBytes)
-			h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "failed", "file_too_small", "Audio file is too small/empty")
+			log.Printf("Background: Audio file empty/corrupted for recording %s: %d bytes",
+				recordingID, fileInfo.Size())
+			h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "failed", "file_too_small",
+				"The audio file appears to be empty or corrupted. Please try recording again.")
 			return
 		}
 
-		// Check minimum duration (5 seconds) to prevent hallucination on very short audio
-		// Note: We rely on the duration metadata from the recording
+		// Check minimum duration (5 seconds) to prevent hallucination on extremely short clips
 		const minDurationSeconds = 5
 		if recording.DurationSeconds != nil && *recording.DurationSeconds < minDurationSeconds {
-			log.Printf("Background: Audio too short for recording %s (user %s): %d seconds (minimum %d seconds)",
-				recordingID, userID, *recording.DurationSeconds, minDurationSeconds)
-			h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "failed", "too_short", "Recording must be at least 1 minute long")
+			log.Printf("Background: Audio too short for recording %s: %d seconds",
+				recordingID, *recording.DurationSeconds)
+			h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "failed", "too_short",
+				fmt.Sprintf("Your recording is only %d seconds long. Please record at least 30 seconds of classroom activity for a meaningful analysis.",
+					*recording.DurationSeconds))
 			return
 		}
 
@@ -173,13 +175,25 @@ func (h *AnalysisHandler) Analyze(c *gin.Context) {
 		if err != nil {
 			log.Printf("Background: Gemini Analysis Failed for recording %s (user %s): %v", recordingID, userID, err)
 
-			// Check if it's an insufficient audio error
-			if strings.Contains(err.Error(), "insufficient_audio") {
-				log.Printf("Background: Audio insufficient for recording %s (user %s)", recordingID, userID)
-				h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "insufficient_audio", "insufficient_content", "Audio does not contain enough teaching content")
-			} else if strings.Contains(err.Error(), "gemini_token_limit") || strings.Contains(err.Error(), "unexpected end of JSON input") {
+			errStr := err.Error()
+			if strings.Contains(errStr, "file_too_large") {
+				// Extract the human-readable message from the error string
+				msg := errStr
+				if idx := strings.Index(errStr, "file_too_large:"); idx >= 0 {
+					msg = errStr[idx+len("file_too_large:"):]
+				}
+				h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "failed", "file_too_large", strings.TrimSpace(msg))
+			} else if strings.Contains(errStr, "file_too_small") {
+				h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "failed", "file_too_small",
+					"The audio file appears to be empty or corrupted. Please try recording again.")
+			} else if strings.Contains(errStr, "insufficient_audio") {
+				log.Printf("Background: Audio completely inaudible for recording %s", recordingID)
+				h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "failed", "poor_audio",
+					"No classroom audio was detected. The recording appears silent or corrupted. Please ensure the microphone was not blocked and try again.")
+			} else if strings.Contains(errStr, "gemini_token_limit") || strings.Contains(errStr, "unexpected end of JSON input") {
 				log.Printf("Background: Token limit exceeded for recording %s (user %s)", recordingID, userID)
-				h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "failed", "token_limit_exceeded", "The analysis generated too much detail and exceeded the AI token limit. Please try again with a shorter recording.")
+				h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "failed", "token_limit_exceeded",
+					"The analysis generated too much detail and exceeded the AI token limit. Please try again with a shorter recording.")
 			} else {
 				h.repo.UpdateRecordingStatusWithFailure(ctx, recordingID, "failed", "ai_service_error", "AI analysis service failed")
 			}
@@ -192,24 +206,27 @@ func (h *AnalysisHandler) Analyze(c *gin.Context) {
 		}
 		processingTime := int(time.Since(startTime).Milliseconds())
 
-		// Transcription removed to save tokens - no longer generated or saved
-		// If needed in future, can be re-enabled by adding back to TEACHAnalysisResult
-
 		// Convert time on learning AND confidence factors to JSONB
 		// We merge them into one map to persist all data without schema changes
 		tolMap := make(map[string]interface{})
 
-		// 1. Marshaling TimeOnLearning struct to map
+		// 1. Marshal TimeOnLearning struct to map
 		tolBytes, _ := json.Marshal(result.TimeOnLearning)
 		json.Unmarshal(tolBytes, &tolMap)
 
-		// 2. Add confidence factors as a nested object "confidence_factors"
-		// This keeps the root cleaner and avoids collision risks
+		// 2. Add confidence factors as a nested object
 		confMap := make(map[string]interface{})
 		confBytes, _ := json.Marshal(result.ConfidenceFactors)
 		json.Unmarshal(confBytes, &confMap)
-
 		tolMap["confidence_factors"] = confMap
+
+		// 3. Persist content_warning so Flutter can show a precise warning banner
+		if result.ContentWarning != nil {
+			cwMap := make(map[string]interface{})
+			cwBytes, _ := json.Marshal(result.ContentWarning)
+			json.Unmarshal(cwBytes, &cwMap)
+			tolMap["content_warning"] = cwMap
+		}
 
 		var tol models.JSONB = tolMap
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"path/filepath"
 	"time"
@@ -41,6 +42,7 @@ func (h *RecordingHandler) Upload(c *gin.Context) {
 	// Parse multipart form
 	file, header, err := c.Request.FormFile("audio")
 	if err != nil {
+		log.Printf("[Upload] FormFile error for user %s: %v", userID, err)
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Audio file is required"})
 		return
 	}
@@ -60,11 +62,13 @@ func (h *RecordingHandler) Upload(c *gin.Context) {
 		".aac": true, ".ogg": true, ".flac": true,
 	}
 	if !validExts[ext] {
+		log.Printf("[Upload] Invalid extension '%s' from user %s (filename: %s)", ext, userID, header.Filename)
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{
 			Error: "Invalid audio format. Supported: WAV, MP3, M4A, AAC, OGG, FLAC",
 		})
 		return
 	}
+	log.Printf("[Upload] Received file '%s' (%.2f MB) from user %s", header.Filename, float64(header.Size)/(1024*1024), userID)
 
 	// Get content type
 	contentType := header.Header.Get("Content-Type")

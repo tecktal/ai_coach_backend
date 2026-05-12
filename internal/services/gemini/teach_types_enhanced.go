@@ -89,14 +89,27 @@ type QualitativeFeedback struct {
 	Recommendations     []Recommendation `json:"recommendations"`
 }
 
+// ContentWarning is included in a successful analysis when the audio had
+// limited content. The analysis proceeds but scores may be incomplete.
+type ContentWarning struct {
+	// Type is one of: "too_short" | "limited_teaching" | "poor_audio"
+	Type            string `json:"type"`
+	Message         string `json:"message"`
+	DetectedSeconds int    `json:"detected_seconds,omitempty"`
+}
+
 // TEACHAnalysisResult with all enhancements (transcription removed to save tokens)
 type TEACHAnalysisResult struct {
-	// Error fields for insufficient audio detection
+	// Hard-failure fields — set ONLY when audio is completely unusable.
+	// When these are set the analysis stops and no other fields are populated.
 	Error            string `json:"error,omitempty"`
 	Message          string `json:"message,omitempty"`
 	DetectedDuration int    `json:"detected_duration,omitempty"`
 
-	// Transcription removed - not needed in response, saves ~1000+ tokens
+	// Soft-warning — set when analysis proceeds but content was limited.
+	// The full analysis is still present; scores reflect what was observable.
+	ContentWarning *ContentWarning `json:"content_warning,omitempty"`
+
 	TimeOnLearning      TimeOnLearning             `json:"time_on_learning"`
 	Elements            map[string]ElementAnalysis `json:"elements"`
 	QualitativeFeedback QualitativeFeedback        `json:"qualitative_feedback"`
