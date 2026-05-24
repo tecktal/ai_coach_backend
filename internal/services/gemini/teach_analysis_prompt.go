@@ -20,12 +20,25 @@ Example "content_warning" field to include in your JSON:
     "detected_seconds": <your estimate of total audio seconds>
   }
 
-### Condition B — Limited Teaching Activity (recording >= 30s but active teaching content < 2 minutes)
-Include this warning if the recording is long enough, but most of it is classroom transitions, off-topic activity, or silence — with less than 2 minutes of observable teaching.
+### Condition B — Limited Teaching Activity (recording >= 3 minutes but active teaching content < 60 seconds)
+Include this warning ONLY when ALL of the following are true:
+  1. Total recording duration is MORE than 3 minutes
+  2. You estimate less than 60 seconds of any teaching-related activity
+
+IMPORTANT — what counts as teaching activity (be inclusive, not strict):
+  - Teacher explaining, questioning, or giving instructions
+  - Students responding to the teacher, reading aloud, or answering questions
+  - Teacher moving around the room while students work (even silently)
+  - Pair work, group discussion, or collaborative activity
+  - Transitions between activities led by the teacher
+  - Any interaction between teacher and students, however brief
+
+Only flag "limited_teaching" if the MAJORITY of the recording is dead silence, pure background noise, or a recording device left on in an empty room with no identifiable classroom activity at all.
+
 Example "content_warning" field to include in your JSON:
   "content_warning": {
     "type": "limited_teaching",
-    "message": "This recording contains limited active teaching activity (approximately <X> minutes detected). The AI Coach analysed all observable interactions. Scores and feedback focus on what was visible in the audio. Consider re-recording during a full teaching segment for richer feedback.",
+    "message": "This recording contains limited teaching content that could be clearly identified (approximately <X> minutes detected). The AI Coach analysed all audible interactions. Consider re-recording during an active teaching segment for more detailed feedback.",
     "detected_seconds": <your estimate of teaching-content seconds>
   }
 

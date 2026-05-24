@@ -426,13 +426,11 @@ func (h *ChatHandler) buildAnalysisContext(ctx context.Context, session *models.
 	currentCtx := fmt.Sprintf(
 		`CURRENT LESSON CONTEXT:
 Lesson: %s — %s
-Overall Score: %.1f/5
 Summary: %s
 Strengths: %v
 Areas for Improvement: %v
 Recommendations: %v`,
 		subject, grade,
-		ptrFloat(analysis.OverallScore),
 		ptrStr(analysis.Summary),
 		analysis.Strengths,
 		analysis.AreasForImprovement,
@@ -456,9 +454,8 @@ Recommendations: %v`,
 			break
 		}
 		priorCtx += fmt.Sprintf(
-			"  • %s: Score %.1f/5 — focus areas: %v\n",
+			"  • %s — focus areas: %v\n",
 			prior.CreatedAt.Format("Jan 2"),
-			ptrFloat(prior.OverallScore),
 			prior.AreasForImprovement,
 		)
 		count++
@@ -476,6 +473,7 @@ IMPORTANT COACHING INSTRUCTIONS:
 - If the teacher improved on a previously noted weakness, acknowledge and celebrate it.
 - If a weakness from a prior lesson recurs, gently note the pattern and offer a specific strategy.
 - Reference dates naturally ("since your Jan 2 lesson...") to make feedback feel personal.
-- Do not list all prior scores robotically — weave context in naturally only when relevant.`,
+- Do not reference numerical scores or ratings — focus on observable behaviours and patterns only.
+- Do not list all prior sessions robotically — weave context in naturally only when relevant.`,
 		count, priorCtx)
 }
